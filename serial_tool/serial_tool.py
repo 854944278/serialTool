@@ -16,22 +16,24 @@ import sys
 import os
 import time
 import json
+import heapq
 import shutil
+from collections import deque
 from datetime import datetime
 import threading
 
 import serial
 import serial.tools.list_ports
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QGroupBox, QLabel, QComboBox, QPushButton, QCheckBox,
-    QLineEdit, QSpinBox, QTextEdit, QTableWidget, QTableWidgetItem,
+    QLineEdit, QSpinBox, QPlainTextEdit, QTableWidget, QTableWidgetItem,
     QHeaderView, QFileDialog, QMessageBox, QSplitter, QStatusBar,
     QAbstractItemView, QInputDialog, QTabWidget, QStyledItemDelegate, QStyleOptionViewItem, QStyle
 )
-from PyQt6.QtGui import QFont, QTextCursor, QIcon, QColor, QPalette
+from PyQt6.QtGui import QFont, QTextCursor, QIcon, QColor, QPalette, QIntValidator, QTextCharFormat, QBrush
 
 
 def _app_dir() -> str:
@@ -104,9 +106,26 @@ def code_to_stopbits(code: str) -> str:
     return t if t in ("1", "1.5", "2") else "1"
 
 
+# 日志窗口最大行数与 UI 批量刷新 / 配置写盘防抖间隔
+MAX_LOG_LINES = 5000
+UI_FLUSH_INTERVAL_MS = 40
+SAVE_DEBOUNCE_MS = 300
+
+# 端口下拉框附加数据角色：标记该端口当前是否在线
+PORT_ONLINE_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+
+
 def hex_to_bytes(hex_str: str) -> bytes:
-    """将包含空格或无空格的 HEX 字符串转换为 bytes"""
-    cleaned = hex_str.replace(" ", "").replace("0x", "").replace("0X", "").replace(",", "")
+    """将包含空白或无空格的 HEX 字符串转换为 bytes"""
+    cleaned = (
+        hex_str.replace(" ", "")
+        .replace("\t", "")
+        .replace("\r", "")
+        .replace("\n", "")
+        .replace("0x", "")
+        .replace("0X", "")
+        .replace(",", "")
+    )
     if len(cleaned) % 2 != 0:
         cleaned = "0" + cleaned
     return bytes.fromhex(cleaned)
@@ -142,143 +161,270 @@ class SerialWorker(QThread):
     error_signal = pyqtSignal(str)
     stats_signal = pyqtSignal(int, int)    # rx_count, tx_count
 
+    MAX_RX_BUFFER = 4096
+    MAX_PENDING_REPLIES = 1000
+
     def __init__(self, ser_instance):
         super().__init__()
         self.ser = ser_instance
         self.is_running = True
-        self.lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._state_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+
+        # 异步延时应答调度（单调度线程 + 最小堆），避免阻塞串口读取
+        self._delay_cond = threading.Condition()
+        self._delay_heap = []  # (due_monotonic, seq, send_bytes, trigger, reply)
+        self._delay_seq = 0
+        self._delay_thread = None
 
         # 规则列表与自动回复总开关
         self.rules = []
+        self._compiled_rules = []
         self.auto_reply_enabled = True
+        self._reset_buffer_flag = False
 
         self.rx_total = 0
         self.tx_total = 0
         self.rx_buffer = bytearray()
 
-    def update_rules(self, rules: list, auto_reply_enabled: bool):
-        with self.lock:
-            self.rules = [dict(r) for r in rules]
-            self.auto_reply_enabled = auto_reply_enabled
-
-    def send_data(self, data_bytes: bytes) -> bool:
-        """主线程或其他线程调用此方法发送字节"""
-        with self.lock:
-            if self.ser and self.ser.is_open:
-                try:
-                    self.ser.write(data_bytes)
-                    self.tx_total += len(data_bytes)
-                    self.sent_signal.emit(data_bytes)
-                    self.stats_signal.emit(self.rx_total, self.tx_total)
-                    return True
-                except Exception as e:
-                    self.error_signal.emit(f"发送异常: {e}")
-                    return False
-        return False
-
-    def run(self):
-        while self.is_running:
-            if not self.ser or not self.ser.is_open:
-                break
+    @staticmethod
+    def _compile_rules(rules: list) -> list:
+        """在规则更新时预编译匹配字节与回复字节，避免每次收包重复编解码"""
+        compiled = []
+        for rule in rules:
+            if not isinstance(rule, dict) or not rule.get("enabled", True):
+                continue
+            mode = str(rule.get("mode", "ASCII")).strip().upper()
+            trigger = str(rule.get("trigger", "")).strip()
+            reply = str(rule.get("reply", ""))
+            append_crlf = bool(rule.get("append_crlf", False))
             try:
-                waiting = self.ser.in_waiting
-                if waiting > 0:
-                    chunk = self.ser.read(waiting)
-                    if chunk:
-                        self.rx_total += len(chunk)
-                        self.received_signal.emit(chunk)
-                        self.stats_signal.emit(self.rx_total, self.tx_total)
-
-                        # 执行自动应答判断
-                        self._handle_auto_reply(chunk)
-                else:
-                    time.sleep(0.01)
-            except Exception as e:
-                self.error_signal.emit(f"串口读取异常: {e}")
-                break
-
-    def _handle_auto_reply(self, chunk: bytes):
-        with self.lock:
-            if not self.auto_reply_enabled or not self.rules:
-                return
-            active_rules = [r for r in self.rules if r.get("enabled", True)]
-
-        # 累积接收流，解决串口分包断粘包问题
-        self.rx_buffer.extend(chunk)
-        if len(self.rx_buffer) > 4096:
-            self.rx_buffer = self.rx_buffer[-4096:]
-
-        for rule in active_rules:
-            mode = rule.get("mode", "ASCII")
-            trigger = rule.get("trigger", "").strip()
-            reply = rule.get("reply", "")
-            append_crlf = rule.get("append_crlf", False)
-            delay_ms = rule.get("delay_ms", 0)
+                delay_ms = max(0, int(rule.get("delay_ms", 0)))
+            except (TypeError, ValueError):
+                delay_ms = 0
 
             if not trigger:
                 continue
 
-            matched = False
+            patterns = []
             send_bytes = b""
-            match_idx = -1
-            match_len = 0
 
             if mode == "ASCII":
-                # 支持 UTF-8 与 GBK 编码匹配
-                t_bytes_utf8 = trigger.encode("utf-8")
-                t_bytes_gbk = trigger.encode("gbk", errors="ignore")
-
-                pos = self.rx_buffer.find(t_bytes_utf8)
-                if pos != -1:
-                    matched = True
-                    match_idx = pos
-                    match_len = len(t_bytes_utf8)
-                elif t_bytes_gbk:
-                    pos_gbk = self.rx_buffer.find(t_bytes_gbk)
-                    if pos_gbk != -1:
-                        matched = True
-                        match_idx = pos_gbk
-                        match_len = len(t_bytes_gbk)
-
-                if matched:
-                    reply_text = reply + ("\r\n" if append_crlf else "")
-                    send_bytes = reply_text.encode("utf-8", errors="replace")
-
+                t_utf8 = trigger.encode("utf-8")
+                if t_utf8:
+                    patterns.append(t_utf8)
+                t_gbk = trigger.encode("gbk", errors="ignore")
+                if t_gbk and t_gbk != t_utf8:
+                    patterns.append(t_gbk)
+                reply_text = reply + ("\r\n" if append_crlf else "")
+                send_bytes = reply_text.encode("utf-8", errors="replace")
             elif mode == "HEX":
                 try:
-                    trigger_bytes = hex_to_bytes(trigger)
-                    pos = self.rx_buffer.find(trigger_bytes)
-                    if pos != -1:
-                        matched = True
-                        match_idx = pos
-                        match_len = len(trigger_bytes)
-                        send_bytes = hex_to_bytes(reply)
-                        if append_crlf:
-                            send_bytes += b"\r\n"
+                    t_bytes = hex_to_bytes(trigger)
+                    r_bytes = hex_to_bytes(reply) if reply.strip() else b""
                 except Exception:
-                    pass
+                    continue
+                if t_bytes:
+                    patterns.append(t_bytes)
+                send_bytes = r_bytes + (b"\r\n" if append_crlf else b"")
 
-            if matched and send_bytes:
-                # 截断已匹配前缀，防止同一段数据重复触发
-                self.rx_buffer = self.rx_buffer[match_idx + match_len:]
+            if patterns and send_bytes:
+                compiled.append({
+                    "trigger": trigger,
+                    "reply": reply,
+                    "patterns": patterns,
+                    "send_bytes": send_bytes,
+                    "delay_ms": delay_ms,
+                })
+        return compiled
 
-                # 延时处理
-                if delay_ms > 0:
-                    time.sleep(delay_ms / 1000.0)
+    def update_rules(self, rules: list, auto_reply_enabled: bool):
+        copied = [dict(r) for r in rules]
+        compiled = self._compile_rules(copied)
+        enabled = bool(auto_reply_enabled)
+        with self._state_lock:
+            self.rules = copied
+            self._compiled_rules = compiled
+            self.auto_reply_enabled = enabled
+            self._reset_buffer_flag = True
+        if not enabled:
+            with self._delay_cond:
+                self._delay_heap.clear()
+                self._delay_cond.notify_all()
 
-                with self.lock:
-                    if self.ser and self.ser.is_open:
-                        try:
-                            self.ser.write(send_bytes)
-                            self.tx_total += len(send_bytes)
-                            self.sent_signal.emit(send_bytes)
-                            self.replied_signal.emit(trigger, reply)
-                            self.stats_signal.emit(self.rx_total, self.tx_total)
-                        except Exception as e:
-                            self.error_signal.emit(f"自动回复失败: {e}")
+    def reset_stats(self):
+        """线程安全地重置收发字节计数"""
+        with self._state_lock:
+            self.rx_total = 0
+            self.tx_total = 0
+            rx_t, tx_t = self.rx_total, self.tx_total
+        self.stats_signal.emit(rx_t, tx_t)
+
+    def _write_bytes(self, data_bytes: bytes, err_prefix: str) -> tuple:
+        """线程安全地写入串口并累加发送计数，信号发送留在锁外"""
+        with self._write_lock:
+            if not (self.ser and self.ser.is_open) or self._stop_event.is_set():
+                return False, 0, 0
+            try:
+                self.ser.write(data_bytes)
+            except Exception as e:
+                if not self._stop_event.is_set():
+                    self.error_signal.emit(f"{err_prefix}: {e}")
+                return False, 0, 0
+        with self._state_lock:
+            self.tx_total += len(data_bytes)
+            rx_t, tx_t = self.rx_total, self.tx_total
+        return True, rx_t, tx_t
+
+    def send_data(self, data_bytes: bytes) -> bool:
+        """主线程或其他线程调用此方法发送字节"""
+        ok, rx_t, tx_t = self._write_bytes(data_bytes, "发送异常")
+        if ok:
+            self.sent_signal.emit(data_bytes)
+            self.stats_signal.emit(rx_t, tx_t)
+        return ok
+
+    def _send_auto_reply(self, send_bytes: bytes, trigger: str, reply: str):
+        ok, rx_t, tx_t = self._write_bytes(send_bytes, "自动回复失败")
+        if ok:
+            self.sent_signal.emit(send_bytes)
+            self.replied_signal.emit(trigger, reply)
+            self.stats_signal.emit(rx_t, tx_t)
+
+    def _ensure_delay_thread(self):
+        if self._delay_thread is None or not self._delay_thread.is_alive():
+            self._delay_thread = threading.Thread(
+                target=self._delay_worker_loop,
+                name="SerialAutoReplyDelay",
+                daemon=True,
+            )
+            self._delay_thread.start()
+
+    def _schedule_delayed_reply(self, delay_ms: int, send_bytes: bytes, trigger: str, reply: str):
+        if self._stop_event.is_set():
+            return
+        due = time.monotonic() + delay_ms / 1000.0
+        with self._delay_cond:
+            if self._stop_event.is_set():
+                return
+            if len(self._delay_heap) >= self.MAX_PENDING_REPLIES:
+                heapq.heappop(self._delay_heap)
+            self._delay_seq += 1
+            heapq.heappush(self._delay_heap, (due, self._delay_seq, send_bytes, trigger, reply))
+            self._ensure_delay_thread()
+            self._delay_cond.notify_all()
+
+    def _delay_worker_loop(self):
+        while True:
+            with self._delay_cond:
+                while not self._stop_event.is_set() and not self._delay_heap:
+                    self._delay_cond.wait()
+                if self._stop_event.is_set():
+                    self._delay_heap.clear()
+                    return
+                remaining = self._delay_heap[0][0] - time.monotonic()
+                if remaining > 0:
+                    self._delay_cond.wait(timeout=remaining)
+                    continue
+                _, _, send_bytes, trigger, reply = heapq.heappop(self._delay_heap)
+
+            if self._stop_event.is_set():
+                return
+            with self._state_lock:
+                enabled = self.auto_reply_enabled
+            if enabled:
+                self._send_auto_reply(send_bytes, trigger, reply)
+
+    def run(self):
+        while self.is_running and not self._stop_event.is_set():
+            if not self.ser or not self.ser.is_open:
+                break
+            try:
+                waiting = self.ser.in_waiting
+                chunk = self.ser.read(waiting if waiting > 0 else 1)
+                if chunk:
+                    # 顺带取走紧随到达缓冲区的剩余字节，降低分片与信号频次
+                    extra = self.ser.in_waiting
+                    if extra > 0:
+                        chunk += self.ser.read(extra)
+                    with self._state_lock:
+                        self.rx_total += len(chunk)
+                        rx_t, tx_t = self.rx_total, self.tx_total
+                    self.received_signal.emit(chunk)
+                    self.stats_signal.emit(rx_t, tx_t)
+
+                    # 执行自动应答判断
+                    self._handle_auto_reply(chunk)
+                elif self.ser.timeout == 0:
+                    # 兜底：若外部以非阻塞模式构造 Serial，避免忙等占满 CPU
+                    time.sleep(0.01)
+            except Exception as e:
+                if self.is_running and not self._stop_event.is_set():
+                    self.error_signal.emit(f"串口读取异常: {e}")
+                break
+
+    def _handle_auto_reply(self, chunk: bytes):
+        with self._state_lock:
+            if self._reset_buffer_flag:
+                self.rx_buffer.clear()
+                self._reset_buffer_flag = False
+            if not self.auto_reply_enabled or not self._compiled_rules:
+                return
+            compiled_rules = self._compiled_rules
+
+        # 累积接收流，解决串口分包断粘包问题
+        self.rx_buffer.extend(chunk)
+        if len(self.rx_buffer) > self.MAX_RX_BUFFER:
+            del self.rx_buffer[:-self.MAX_RX_BUFFER]
+
+        # 按字节流中最早出现的位置依次命中，避免靠后规则截断掉前面的待匹配数据，并支持同包多次触发
+        while True:
+            best_pos = -1
+            best_len = 0
+            best_rule = None
+
+            for rule in compiled_rules:
+                for pat in rule["patterns"]:
+                    pos = self.rx_buffer.find(pat)
+                    if pos != -1 and (best_pos == -1 or pos < best_pos):
+                        best_pos = pos
+                        best_len = len(pat)
+                        best_rule = rule
+
+            if best_rule is None:
+                break
+
+            del self.rx_buffer[:best_pos + best_len]
+
+            if best_rule["delay_ms"] > 0:
+                self._schedule_delayed_reply(
+                    best_rule["delay_ms"],
+                    best_rule["send_bytes"],
+                    best_rule["trigger"],
+                    best_rule["reply"],
+                )
+            else:
+                self._send_auto_reply(
+                    best_rule["send_bytes"],
+                    best_rule["trigger"],
+                    best_rule["reply"],
+                )
 
     def stop(self):
         self.is_running = False
+        self._stop_event.set()
+        with self._delay_cond:
+            self._delay_heap.clear()
+            self._delay_cond.notify_all()
+        if self.ser and self.ser.is_open:
+            try:
+                if hasattr(self.ser, "cancel_read"):
+                    self.ser.cancel_read()
+            except Exception:
+                pass
+        if self._delay_thread and self._delay_thread.is_alive():
+            self._delay_thread.join(timeout=1.0)
         self.wait(1000)
 
 
@@ -303,6 +449,19 @@ class SerialToolWindow(QMainWindow):
         self._suppress_save = False
         # 多项目存储：{"schema":2,"current":"项目名","projects":{名称:{"serial":{...},"rules":[...]}}}
         self._store = {"schema": STORE_SCHEMA, "current": DEFAULT_PROJECT, "projects": {}}
+
+        # 日志/统计批量刷新与配置防抖写盘
+        self._pending_logs = deque(maxlen=MAX_LOG_LINES)
+        self._log_formats = {}
+        self._pending_stats = None
+        self._ui_flush_timer = QTimer(self)
+        self._ui_flush_timer.setInterval(UI_FLUSH_INTERVAL_MS)
+        self._ui_flush_timer.timeout.connect(self._flush_ui_updates)
+
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(SAVE_DEBOUNCE_MS)
+        self._save_timer.timeout.connect(self.save_rules_to_disk)
 
         self._init_ui()
         self.refresh_port_list()
@@ -365,6 +524,7 @@ class SerialToolWindow(QMainWindow):
         serial_grid.addWidget(QLabel("波特率:"), 1, 0)
         self.cb_baudrate = QComboBox()
         self.cb_baudrate.setEditable(True)
+        self.cb_baudrate.lineEdit().setValidator(QIntValidator(1, 20000000, self))
         self.cb_baudrate.addItems(["9600", "19200", "38400", "57600", "115200", "230400", "460800", "921600"])
         self.cb_baudrate.setCurrentText("115200")
         self.cb_baudrate.currentTextChanged.connect(self._on_serial_cfg_changed)
@@ -440,9 +600,11 @@ class SerialToolWindow(QMainWindow):
         top_layout = QVBoxLayout(top_box)
         top_layout.setContentsMargins(0, 0, 0, 0)
 
-        # 接收窗口
-        self.txt_rx = QTextEdit()
+        # 接收窗口（使用 QPlainTextEdit + 最大行数上限，避免富文本膨胀卡顿与 HTML 注入）
+        self.txt_rx = QPlainTextEdit()
         self.txt_rx.setReadOnly(True)
+        self.txt_rx.setUndoRedoEnabled(False)
+        self.txt_rx.setMaximumBlockCount(MAX_LOG_LINES)
         self.txt_rx.setFont(QFont("Monospace", 9))
         self.txt_rx.setStyleSheet("background-color: #1e1e1e; color: #d4d4d4;")
         top_layout.addWidget(QLabel("数据接收监视窗口:"))
@@ -717,6 +879,7 @@ class SerialToolWindow(QMainWindow):
     def load_rules_on_startup(self):
         """启动时读取 serial_rules.json：v2 多项目格式，兼容 v1 纯数组并自动迁移"""
         self._suppress_save = True
+        needs_save = False
         try:
             data = None
             existed = os.path.exists(self._rules_path)
@@ -733,14 +896,19 @@ class SerialToolWindow(QMainWindow):
                         msg = f"配置文件解析失败({e})"
                     self._append_log_message(f"--- [警告] {msg}，改用默认项目 ---", color="#e57373")
                     data = None
+                    needs_save = True
+            else:
+                needs_save = True
 
             self._store, migrated = self._coerce_store(data)
             if migrated:
                 self._backup_v1_file()
+                needs_save = True
             elif existed and data is not None and not (
                 isinstance(data, dict) and isinstance(data.get("projects"), dict)
             ):
                 # 合法 JSON 但结构不认识，原样备份，避免被默认项目覆盖丢失
+                needs_save = True
                 backup_path = self._rules_path + ".bak"
                 try:
                     shutil.copy2(self._rules_path, backup_path)
@@ -771,21 +939,35 @@ class SerialToolWindow(QMainWindow):
             self._refresh_rules_table()
             self._refresh_sends_table()
             self._suppress_save = False
-        self.save_rules_to_disk()
+        self._flush_ui_updates()
+        if needs_save:
+            self.save_rules_to_disk()
+
+    def _commit_current_project_to_store(self):
+        """把界面上当前项目的最新状态同步回内存中的 self._store"""
+        cur = self._store.get("current") or DEFAULT_PROJECT
+        projects = self._store.setdefault("projects", {})
+        proj = projects.setdefault(cur, {"serial": dict(DEFAULT_SERIAL), "rules": [], "sends": []})
+        proj["serial"] = self._capture_serial()
+        proj["rules"] = self.rules
+        proj["sends"] = self.sends
+        self._store["schema"] = STORE_SCHEMA
+        self._store["current"] = cur
+
+    def _schedule_save(self):
+        """防抖落盘，避免高频编辑（如输入波特率、逐单元格修改）反复写文件"""
+        if getattr(self, "_suppress_save", False):
+            return
+        self._save_timer.start()
 
     def save_rules_to_disk(self) -> bool:
         """把当前项目的串口参数与规则并入 store，再原子写入 serial_rules.json"""
         if getattr(self, "_suppress_save", False):
             return False
+        if self._save_timer.isActive():
+            self._save_timer.stop()
         try:
-            cur = self._store.get("current") or DEFAULT_PROJECT
-            projects = self._store.setdefault("projects", {})
-            proj = projects.setdefault(cur, {"serial": dict(DEFAULT_SERIAL), "rules": [], "sends": []})
-            proj["serial"] = self._capture_serial()
-            proj["rules"] = self.rules
-            proj["sends"] = self.sends
-            self._store["schema"] = STORE_SCHEMA
-            self._store["current"] = cur
+            self._commit_current_project_to_store()
 
             tmp_path = self._rules_path + ".tmp"
             with open(tmp_path, "w", encoding="utf-8") as f:
@@ -797,10 +979,21 @@ class SerialToolWindow(QMainWindow):
             return False
 
     # ---------------- 项目切换与管理 ----------------
+    def _is_selected_port_online(self) -> bool:
+        return bool(self.cb_ports.currentData()) and (self.cb_ports.currentData(PORT_ONLINE_ROLE) is not False)
+
+    def _update_port_button_state(self):
+        if self.ser and self.ser.is_open:
+            self.btn_toggle_port.setEnabled(True)
+        else:
+            self.btn_toggle_port.setEnabled(self._is_selected_port_online())
+
     def _capture_serial(self) -> dict:
         """抓取界面当前串口设置（端口 + 波特率 + 校验位 + 停止位）"""
         try:
-            baud = int(self.cb_baudrate.currentText())
+            baud = int(self.cb_baudrate.currentText().strip())
+            if baud <= 0:
+                baud = DEFAULT_SERIAL["baudrate"]
         except (TypeError, ValueError):
             baud = DEFAULT_SERIAL["baudrate"]
         return {
@@ -811,23 +1004,43 @@ class SerialToolWindow(QMainWindow):
         }
 
     def _apply_serial(self, cfg) -> bool:
-        """把配置回填到串口控件（只回填，不打开串口）；返回绑定端口是否存在于当前列表"""
+        """把配置回填到串口控件（只回填，不打开串口）；返回绑定端口是否存在于当前在线列表"""
         cfg = self._normalize_serial(cfg)
+        # 清理其他项目遗留的离线占位项，避免下拉框堆积无效端口
+        for i in range(self.cb_ports.count() - 1, -1, -1):
+            if self.cb_ports.itemData(i, PORT_ONLINE_ROLE) is False and self.cb_ports.itemData(i):
+                self.cb_ports.removeItem(i)
+
         port_ok = True
-        if cfg["port"]:
-            idx = self.cb_ports.findData(cfg["port"])
-            if idx >= 0:
+        target_port = cfg["port"]
+        if target_port:
+            idx = self.cb_ports.findData(target_port)
+            if idx >= 0 and self.cb_ports.itemData(idx, PORT_ONLINE_ROLE) is not False:
                 self.cb_ports.setCurrentIndex(idx)
             else:
+                # 以离线占位项保留原绑定端口，防止后续保存覆盖掉项目绑定的串口号
                 port_ok = False
+                if self.cb_ports.count() == 1 and not self.cb_ports.itemData(0):
+                    self.cb_ports.clear()
+                self.cb_ports.addItem(f"{target_port} (未检测到)", target_port)
+                new_idx = self.cb_ports.count() - 1
+                self.cb_ports.setItemData(new_idx, False, PORT_ONLINE_ROLE)
+                self.cb_ports.setCurrentIndex(new_idx)
+        elif self.cb_ports.count() == 0:
+            self.cb_ports.addItem("无可用串口", "")
+            self.cb_ports.setItemData(0, False, PORT_ONLINE_ROLE)
+
         self.cb_baudrate.setCurrentText(str(cfg["baudrate"]))
         self.cb_parity.setCurrentText(code_to_parity(cfg["parity"]))
         self.cb_stopbits.setCurrentText(code_to_stopbits(cfg["stopbits"]))
+        self._update_port_button_state()
         return port_ok
 
     def _update_project_summary(self):
         port = self.cb_ports.currentData() or "未选择"
-        baud = self.cb_baudrate.currentText() or "-"
+        if port != "未选择" and not self._is_selected_port_online():
+            port = f"{port} (未检测到)"
+        baud = self.cb_baudrate.currentText().strip() or "-"
         parity = parity_to_code(self.cb_parity.currentText())
         stop = stopbits_to_code(self.cb_stopbits.currentText())
         self.lbl_project_summary.setText(f"串口: {port} · {baud} · 8{parity}{stop}")
@@ -852,9 +1065,10 @@ class SerialToolWindow(QMainWindow):
         self.btn_del_project.setEnabled(len(names) > 1)
 
     def _on_serial_cfg_changed(self, *_):
-        """端口/波特率/校验位/停止位变化 -> 更新摘要并写回当前项目"""
+        """端口/波特率/校验位/停止位变化 -> 更新摘要并防抖写回当前项目"""
+        self._update_port_button_state()
         self._update_project_summary()
-        self.save_rules_to_disk()
+        self._schedule_save()
 
     def _on_project_changed(self, index: int):
         if getattr(self, "_suppress_save", False):
@@ -870,7 +1084,7 @@ class SerialToolWindow(QMainWindow):
         if name not in self._store.get("projects", {}):
             return
 
-        self.save_rules_to_disk()
+        self._commit_current_project_to_store()
 
         was_open = bool(self.ser and self.ser.is_open)
         if was_open:
@@ -884,12 +1098,12 @@ class SerialToolWindow(QMainWindow):
         self._suppress_save = True
         try:
             port_ok = self._apply_serial(proj.get("serial") or {})
+            self._refresh_rules_table()
+            self._refresh_sends_table()
+            self._update_project_ui()
         finally:
             self._suppress_save = False
 
-        self._refresh_rules_table()
-        self._refresh_sends_table()
-        self._update_project_ui()
         self.save_rules_to_disk()
 
         bound = (proj.get("serial") or {}).get("port") or ""
@@ -918,7 +1132,7 @@ class SerialToolWindow(QMainWindow):
         name = self._ask_project_name("新建项目")
         if not name:
             return
-        self.save_rules_to_disk()
+        self._commit_current_project_to_store()
         self._store["projects"][name] = {
             "serial": self._capture_serial(),
             "rules": self._default_sample_rules(),
@@ -945,7 +1159,7 @@ class SerialToolWindow(QMainWindow):
             QMessageBox.warning(self, "提示", f"项目「{new}」已存在")
             return
 
-        self.save_rules_to_disk()
+        self._commit_current_project_to_store()
         projects = self._store["projects"]
         projects[new] = projects.pop(old)
         self._store["current"] = new
@@ -963,7 +1177,7 @@ class SerialToolWindow(QMainWindow):
         if not name:
             return
 
-        self.save_rules_to_disk()
+        self._commit_current_project_to_store()
         base = self._store["projects"][old]
         self._store["projects"][name] = {
             "serial": dict(base.get("serial") or {}),
@@ -1004,12 +1218,12 @@ class SerialToolWindow(QMainWindow):
         self._suppress_save = True
         try:
             self._apply_serial(projects[new_cur].get("serial") or {})
+            self._refresh_rules_table()
+            self._refresh_sends_table()
+            self._update_project_ui()
         finally:
             self._suppress_save = False
 
-        self._refresh_rules_table()
-        self._refresh_sends_table()
-        self._update_project_ui()
         self.save_rules_to_disk()
         self.status_bar.showMessage(f"已删除项目「{cur}」，当前项目「{new_cur}」", 6000)
 
@@ -1023,24 +1237,30 @@ class SerialToolWindow(QMainWindow):
 
     def refresh_port_list(self):
         """扫描当前系统的可用串口设备，尽量保住当前选择/项目绑定的端口"""
-        keep = self.cb_ports.currentData()
+        keep = self.cb_ports.currentData() or self._bound_port_of_current_project()
         self._suppress_save = True
         try:
             self.cb_ports.clear()
             ports = serial.tools.list_ports.comports()
             for p in ports:
                 self.cb_ports.addItem(f"{p.device} ({p.description})", p.device)
-            if not ports:
-                self.cb_ports.addItem("无可用串口", "")
-                self.btn_toggle_port.setEnabled(False)
-            else:
-                self.btn_toggle_port.setEnabled(True)
-                target = keep or self._bound_port_of_current_project()
-                idx = self.cb_ports.findData(target) if target else -1
+                self.cb_ports.setItemData(self.cb_ports.count() - 1, True, PORT_ONLINE_ROLE)
+
+            if keep:
+                idx = self.cb_ports.findData(keep)
                 if idx >= 0:
                     self.cb_ports.setCurrentIndex(idx)
+                else:
+                    self.cb_ports.addItem(f"{keep} (未检测到)", keep)
+                    new_idx = self.cb_ports.count() - 1
+                    self.cb_ports.setItemData(new_idx, False, PORT_ONLINE_ROLE)
+                    self.cb_ports.setCurrentIndex(new_idx)
+            elif not ports:
+                self.cb_ports.addItem("无可用串口", "")
+                self.cb_ports.setItemData(0, False, PORT_ONLINE_ROLE)
         finally:
             self._suppress_save = False
+        self._update_port_button_state()
         self._update_project_summary()
 
     def toggle_serial_port(self):
@@ -1055,8 +1275,17 @@ class SerialToolWindow(QMainWindow):
         if not port_dev:
             QMessageBox.warning(self, "警告", "请选择有效的串口设备！")
             return
+        if self.cb_ports.currentData(PORT_ONLINE_ROLE) is False:
+            QMessageBox.warning(self, "警告", f"串口 {port_dev} 当前未检测到，请检查连接后点击刷新！")
+            return
 
-        baudrate = int(self.cb_baudrate.currentText())
+        try:
+            baudrate = int(self.cb_baudrate.currentText().strip())
+            if baudrate <= 0:
+                raise ValueError("波特率必须大于 0")
+        except ValueError:
+            QMessageBox.warning(self, "警告", "请输入有效的正整数波特率！")
+            return
 
         # 校验位（配置存代码 N/O/E，界面显示中文标签）
         parity = {
@@ -1070,23 +1299,27 @@ class SerialToolWindow(QMainWindow):
             "2": serial.STOPBITS_TWO,
         }.get(stopbits_to_code(self.cb_stopbits.currentText()), serial.STOPBITS_ONE)
 
+        ser = None
+        worker = None
         try:
-            self.ser = serial.Serial(
+            ser = serial.Serial(
                 port=port_dev,
                 baudrate=baudrate,
                 parity=parity,
                 stopbits=stopbits,
-                timeout=0.1
+                timeout=0.05
             )
             # 创建后台工作线程
-            self.worker = SerialWorker(self.ser)
-            self.worker.received_signal.connect(self.on_data_received)
-            self.worker.sent_signal.connect(self.on_data_sent)
-            self.worker.replied_signal.connect(self.on_auto_replied)
-            self.worker.error_signal.connect(self.on_serial_error)
-            self.worker.stats_signal.connect(self.on_stats_updated)
+            worker = SerialWorker(ser)
+            worker.received_signal.connect(self.on_data_received)
+            worker.sent_signal.connect(self.on_data_sent)
+            worker.replied_signal.connect(self.on_auto_replied)
+            worker.error_signal.connect(self.on_serial_error)
+            worker.stats_signal.connect(self.on_stats_updated)
 
-            self._sync_rules_to_worker()
+            self.ser = ser
+            self.worker = worker
+            self._sync_rules_to_worker(save_immediately=False)
             self.worker.start()
 
             # UI 状态变更
@@ -1099,10 +1332,20 @@ class SerialToolWindow(QMainWindow):
             self.btn_refresh.setEnabled(False)
             self.btn_send.setEnabled(True)
             self._update_send_buttons_state()
+            self._update_port_button_state()
 
             self.status_bar.showMessage(f"已连接: {port_dev} @ {baudrate} bps")
             self._append_log_message(f"--- 串口已成功打开: {port_dev}, 波特率: {baudrate} ---", color="#4caf50")
         except Exception as e:
+            if worker is not None:
+                worker.stop()
+            if ser is not None and ser.is_open:
+                try:
+                    ser.close()
+                except Exception:
+                    pass
+            self.worker = None
+            self.ser = None
             QMessageBox.critical(self, "错误", f"无法打开串口 {port_dev}:\n{str(e)}")
 
     def close_serial_port(self):
@@ -1110,11 +1353,12 @@ class SerialToolWindow(QMainWindow):
             self.worker.stop()
             self.worker = None
 
-        if self.ser and self.ser.is_open:
-            try:
-                self.ser.close()
-            except Exception:
-                pass
+        if self.ser:
+            if self.ser.is_open:
+                try:
+                    self.ser.close()
+                except Exception:
+                    pass
             self.ser = None
 
         self.btn_toggle_port.setText("打开串口")
@@ -1126,6 +1370,7 @@ class SerialToolWindow(QMainWindow):
         self.btn_refresh.setEnabled(True)
         self.btn_send.setEnabled(False)
         self._update_send_buttons_state()
+        self._update_port_button_state()
 
         self.status_bar.showMessage("串口已断开")
         self._append_log_message("--- 串口已关闭 ---", color="#ff9800")
@@ -1162,7 +1407,9 @@ class SerialToolWindow(QMainWindow):
 
     @pyqtSlot(int, int)
     def on_stats_updated(self, rx_bytes: int, tx_bytes: int):
-        self.lbl_stats.setText(f"RX: {rx_bytes} Bytes | TX: {tx_bytes} Bytes")
+        self._pending_stats = (rx_bytes, tx_bytes)
+        if not self._ui_flush_timer.isActive():
+            self._ui_flush_timer.start()
 
     def _build_payload(self, text: str, is_hex: bool, append_crlf: bool):
         """把文本转成待发送字节；内容为空返回 None，HEX 非法时提示并返回 None"""
@@ -1263,7 +1510,7 @@ class SerialToolWindow(QMainWindow):
             preset["note"] = item.text()
         else:
             return
-        self.save_rules_to_disk()
+        self._schedule_save()
 
     def _add_send_from_input(self):
         """把上方手动输入框的内容存为一条预设（HEX / 加换行按当前勾选状态）"""
@@ -1339,28 +1586,111 @@ class SerialToolWindow(QMainWindow):
             label = f"第 {row + 1} 条" + (f"（{note}）" if note else "")
             self.status_bar.showMessage(f"已发送{label}", 3000)
 
+    def _get_log_format(self, color: str) -> QTextCharFormat:
+        fmt = self._log_formats.get(color)
+        if fmt is None:
+            fmt = QTextCharFormat()
+            fmt.setForeground(QColor(color))
+            self._log_formats[color] = fmt
+        return fmt
+
     def _append_log_message(self, message: str, color: str = "#d4d4d4"):
-        self.txt_rx.moveCursor(QTextCursor.MoveOperation.End)
-        html = f'<div style="color: {color}; margin: 2px 0;">{message}</div>'
-        self.txt_rx.append(html)
-        if self.chk_rx_autoscroll.isChecked():
-            self.txt_rx.moveCursor(QTextCursor.MoveOperation.End)
+        self._pending_logs.append((message, color))
+        if not self._ui_flush_timer.isActive():
+            self._ui_flush_timer.start()
+
+    def _flush_ui_updates(self):
+        if self._pending_logs:
+            doc = self.txt_rx.document()
+            cursor = QTextCursor(doc)
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            is_empty = doc.isEmpty()
+
+            cursor.beginEditBlock()
+            while self._pending_logs:
+                msg, color = self._pending_logs.popleft()
+                if is_empty:
+                    is_empty = False
+                else:
+                    cursor.insertBlock()
+                cursor.setCharFormat(self._get_log_format(color))
+                cursor.insertText(msg)
+            cursor.endEditBlock()
+
+            if self.chk_rx_autoscroll.isChecked():
+                sb = self.txt_rx.verticalScrollBar()
+                sb.setValue(sb.maximum())
+
+        if self._pending_stats is not None:
+            rx_bytes, tx_bytes = self._pending_stats
+            self._pending_stats = None
+            self.lbl_stats.setText(f"RX: {rx_bytes} Bytes | TX: {tx_bytes} Bytes")
+
+        if not self._pending_logs and self._pending_stats is None:
+            self._ui_flush_timer.stop()
 
     def clear_rx_window(self):
+        self._pending_logs.clear()
         self.txt_rx.clear()
 
     def clear_stats(self):
+        self._pending_stats = None
         if self.worker:
-            self.worker.rx_total = 0
-            self.worker.tx_total = 0
+            self.worker.reset_stats()
         self.lbl_stats.setText("RX: 0 Bytes | TX: 0 Bytes")
 
     # ---------------- 自动应答规则管理逻辑 ----------------
-    def _sync_rules_to_worker(self):
+    def _sync_rules_to_worker(self, *_args, save_immediately: bool = False):
         if self.worker:
             self.worker.update_rules(self.rules, self.chk_auto_reply.isChecked())
-        # 实时落盘，保证重启后仍保留上次的规则
-        self.save_rules_to_disk()
+        # 实时落盘（高频修改走防抖，关键操作可立即落盘）
+        if save_immediately:
+            self.save_rules_to_disk()
+        else:
+            self._schedule_save()
+
+    @staticmethod
+    def _validate_rule_hex(rule: dict) -> tuple:
+        """校验单条 HEX 规则的触发与应答字段，返回 (trigger_ok, reply_ok, err_msg)"""
+        if str(rule.get("mode", "ASCII")).upper() != "HEX":
+            return True, True, ""
+        trigger_ok = True
+        reply_ok = True
+        errs = []
+        trigger = str(rule.get("trigger", "")).strip()
+        reply = str(rule.get("reply", "")).strip()
+        if trigger:
+            try:
+                hex_to_bytes(trigger)
+            except Exception as e:
+                trigger_ok = False
+                errs.append(f"触发 HEX 非法: {e}")
+        if reply:
+            try:
+                hex_to_bytes(reply)
+            except Exception as e:
+                reply_ok = False
+                errs.append(f"应答 HEX 非法: {e}")
+        return trigger_ok, reply_ok, "；".join(errs)
+
+    def _apply_rule_row_validation_style(self, row: int, rule: dict):
+        """对非法 HEX 单元格标红并挂提示，合法则恢复默认样式"""
+        trigger_ok, reply_ok, err_msg = self._validate_rule_hex(rule)
+        err_brush = QBrush(QColor("#ffebee"))
+        clear_brush = QBrush()
+        prev_block = self.table_rules.blockSignals(True)
+        try:
+            t_item = self.table_rules.item(row, 1)
+            if t_item is not None:
+                t_item.setBackground(clear_brush if trigger_ok else err_brush)
+                t_item.setToolTip("" if trigger_ok else err_msg)
+            r_item = self.table_rules.item(row, 2)
+            if r_item is not None:
+                r_item.setBackground(clear_brush if reply_ok else err_brush)
+                r_item.setToolTip("" if reply_ok else err_msg)
+        finally:
+            self.table_rules.blockSignals(prev_block)
+        return trigger_ok and reply_ok, err_msg
 
     def _refresh_rules_table(self):
         self.table_rules.blockSignals(True)
@@ -1378,9 +1708,10 @@ class SerialToolWindow(QMainWindow):
             self.table_rules.setItem(row, 4, QTableWidgetItem("是" if rule.get("append_crlf", False) else "否"))
             self.table_rules.setItem(row, 5, QTableWidgetItem(str(rule.get("delay_ms", 0))))
             self.table_rules.setItem(row, 6, QTableWidgetItem(rule.get("note", "")))
+            self._apply_rule_row_validation_style(row, rule)
 
         self.table_rules.blockSignals(False)
-        self._sync_rules_to_worker()
+        self._sync_rules_to_worker(save_immediately=True)
 
     def _on_table_item_changed(self, item):
         """监听表格任意单元格修改，实时同步到 self.rules 并推送到后台线程立即生效"""
@@ -1394,9 +1725,29 @@ class SerialToolWindow(QMainWindow):
         if col == 0:
             rule["enabled"] = (item.checkState() == Qt.CheckState.Checked)
         elif col == 1:
-            rule["trigger"] = item.text().strip()
+            new_trigger = item.text().strip()
+            if str(rule.get("mode", "ASCII")).upper() == "HEX" and new_trigger:
+                try:
+                    hex_to_bytes(new_trigger)
+                except Exception as e:
+                    QMessageBox.warning(self, "HEX格式校验失败", f"触发条件不是合法十六进制 (如 AA BB 01):\n{e}")
+                    self.table_rules.blockSignals(True)
+                    item.setText(rule.get("trigger", ""))
+                    self.table_rules.blockSignals(False)
+                    return
+            rule["trigger"] = new_trigger
         elif col == 2:
-            rule["reply"] = item.text()
+            new_reply = item.text()
+            if str(rule.get("mode", "ASCII")).upper() == "HEX" and new_reply.strip():
+                try:
+                    hex_to_bytes(new_reply)
+                except Exception as e:
+                    QMessageBox.warning(self, "HEX格式校验失败", f"应答内容不是合法十六进制 (如 01 03 02 FF):\n{e}")
+                    self.table_rules.blockSignals(True)
+                    item.setText(rule.get("reply", ""))
+                    self.table_rules.blockSignals(False)
+                    return
+            rule["reply"] = new_reply
         elif col == 3:
             val = item.text().strip().upper()
             rule["mode"] = "HEX" if val in ["HEX", "H", "16"] else "ASCII"
@@ -1420,8 +1771,12 @@ class SerialToolWindow(QMainWindow):
         elif col == 6:
             rule["note"] = item.text()
 
-        self._sync_rules_to_worker()
-        self.status_bar.showMessage(f"第 {row + 1} 行规则已修改并实时生效！", 3000)
+        ok, err_msg = self._apply_rule_row_validation_style(row, rule)
+        self._sync_rules_to_worker(save_immediately=False)
+        if not ok:
+            self.status_bar.showMessage(f"第 {row + 1} 行 HEX 格式有误（暂不会生效）: {err_msg}", 5000)
+        else:
+            self.status_bar.showMessage(f"第 {row + 1} 行规则已修改并实时生效！", 3000)
 
     def add_rule_from_ui(self):
         trigger = self.rule_trigger_edit.text().strip()
@@ -1516,8 +1871,11 @@ class SerialToolWindow(QMainWindow):
             QMessageBox.critical(self, "导入失败", str(e))
 
     def closeEvent(self, event):
-        """窗口关闭时保存规则并安全释放串口连接"""
-        self.save_rules_to_disk()
+        """窗口关闭时落盘未保存配置并安全释放串口连接"""
+        if self._save_timer.isActive():
+            self.save_rules_to_disk()
+        if self._ui_flush_timer.isActive():
+            self._ui_flush_timer.stop()
         self.close_serial_port()
         event.accept()
 
