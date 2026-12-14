@@ -25,7 +25,7 @@ import threading
 import serial
 import serial.tools.list_ports
 
-from PyQt6.QtCore import Qt, QEvent, QRect, QThread, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import Qt, QEvent, QPointF, QRect, QRectF, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QGroupBox, QLabel, QComboBox, QPushButton, QCheckBox,
@@ -33,7 +33,10 @@ from PyQt6.QtWidgets import (
     QHeaderView, QFileDialog, QMessageBox, QSplitter, QStatusBar,
     QAbstractItemView, QInputDialog, QTabWidget, QStyledItemDelegate, QStyleOptionViewItem, QStyle
 )
-from PyQt6.QtGui import QFont, QTextCursor, QIcon, QColor, QPalette, QIntValidator, QTextCharFormat, QBrush
+from PyQt6.QtGui import (
+    QFont, QTextCursor, QIcon, QColor, QPalette, QIntValidator,
+    QTextCharFormat, QBrush, QPainter, QPen
+)
 
 
 def _app_dir() -> str:
@@ -206,27 +209,27 @@ def bytes_to_hex_str(b: bytes) -> str:
 
 
 class _PlainItemDelegate(QStyledItemDelegate):
-    """去掉焦点虚线框，并将纯勾选列（无文本的 checkable 单元格）复选框居中绘制与响应点击"""
+    """去掉焦点虚线框，并将真正设置了 CheckStateRole 的勾选列居中自绘与响应点击"""
+
+    CHECK_SIZE = 16
 
     @staticmethod
     def _is_centered_check_cell(index) -> bool:
+        # Qt 默认 QTableWidgetItem 均带 ItemIsUserCheckable 标志，必须同时存在 CheckStateRole 才是真正的勾选列
+        if index.data(Qt.ItemDataRole.CheckStateRole) is None:
+            return False
         flags = index.flags()
         if not (flags & Qt.ItemFlag.ItemIsUserCheckable):
             return False
         text = index.data(Qt.ItemDataRole.DisplayRole)
         return not text
 
-    @staticmethod
-    def _centered_check_rect(option: QStyleOptionViewItem) -> QRect:
-        style = option.widget.style() if option.widget is not None else QApplication.style()
-        indicator = style.subElementRect(
-            QStyle.SubElement.SE_ItemViewItemCheckIndicator, option, option.widget
-        )
-        w = indicator.width() or 16
-        h = indicator.height() or 16
-        x = option.rect.x() + (option.rect.width() - w) // 2
-        y = option.rect.y() + (option.rect.height() - h) // 2
-        return QRect(x, y, w, h)
+    @classmethod
+    def _centered_check_rect(cls, option: QStyleOptionViewItem) -> QRect:
+        size = cls.CHECK_SIZE
+        x = option.rect.x() + (option.rect.width() - size) // 2
+        y = option.rect.y() + (option.rect.height() - size) // 2
+        return QRect(x, y, size, size)
 
     def paint(self, painter, option, index):
         opt = QStyleOptionViewItem(option)
@@ -239,17 +242,42 @@ class _PlainItemDelegate(QStyledItemDelegate):
             opt.text = ""
             style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
 
-            check_opt = QStyleOptionViewItem(opt)
-            check_opt.rect = self._centered_check_rect(opt)
-            check_opt.state &= ~(QStyle.StateFlag.State_On | QStyle.StateFlag.State_Off | QStyle.StateFlag.State_NoChange)
             state_val = index.data(Qt.ItemDataRole.CheckStateRole)
-            if state_val == Qt.CheckState.Checked or state_val == Qt.CheckState.Checked.value:
-                check_opt.state |= QStyle.StateFlag.State_On
+            is_checked = (state_val == Qt.CheckState.Checked or state_val == Qt.CheckState.Checked.value)
+            is_enabled = bool(opt.state & QStyle.StateFlag.State_Enabled)
+            is_hover = bool(opt.state & QStyle.StateFlag.State_MouseOver)
+
+            rect = self._centered_check_rect(opt)
+            box = QRectF(rect.x() + 0.5, rect.y() + 0.5, rect.width() - 1.0, rect.height() - 1.0)
+
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            if is_checked:
+                fill_color = QColor("#1d4ed8") if is_hover else QColor("#2563eb")
+                if not is_enabled:
+                    fill_color = QColor("#93c5fd")
+                painter.setPen(QPen(fill_color, 1.0))
+                painter.setBrush(fill_color)
+                painter.drawRoundedRect(box, 3.0, 3.0)
+
+                # 居中绘制高对比度白色对勾，不依赖各系统主题对 PE_IndicatorItemViewItemCheck 的差异实现
+                check_pen = QPen(QColor("#ffffff"), 2.0)
+                check_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                check_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                painter.setPen(check_pen)
+                bx, by, bw, bh = box.x(), box.y(), box.width(), box.height()
+                p1 = QPointF(bx + bw * 0.22, by + bh * 0.52)
+                p2 = QPointF(bx + bw * 0.43, by + bh * 0.73)
+                p3 = QPointF(bx + bw * 0.80, by + bh * 0.28)
+                painter.drawPolyline(p1, p2, p3)
             else:
-                check_opt.state |= QStyle.StateFlag.State_Off
-            style.drawPrimitive(
-                QStyle.PrimitiveElement.PE_IndicatorItemViewItemCheck, check_opt, painter, opt.widget
-            )
+                border_color = QColor("#2563eb") if is_hover else QColor("#64748b")
+                if not is_enabled:
+                    border_color = QColor("#cbd5e1")
+                painter.setPen(QPen(border_color, 1.3))
+                painter.setBrush(QColor("#ffffff"))
+                painter.drawRoundedRect(box, 3.0, 3.0)
+            painter.restore()
             return
 
         super().paint(painter, opt, index)

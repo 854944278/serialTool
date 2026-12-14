@@ -218,6 +218,38 @@ def test_ui_stability_and_performance():
                 assert win.table_sends.item(0, 0) is not None
                 assert win.table_sends.item(0, 0).isSelected(), "发送配置第 0 列未参与整行高亮"
                 assert win.table_sends.item(0, 1).isSelected()
+
+                # 9. 空文本单元格（自动应答备注、发送配置内容/备注）绝不可被误判为勾选框
+                delegate = serial_tool._PlainItemDelegate
+                rule_enable_idx = win.table_rules.model().index(0, 0)
+                rule_note_idx = win.table_rules.model().index(0, 6)
+                send_data_idx = win.table_sends.model().index(0, 1)
+                send_hex_idx = win.table_sends.model().index(0, 2)
+                send_crlf_idx = win.table_sends.model().index(0, 3)
+                send_note_idx = win.table_sends.model().index(0, 4)
+                assert delegate._is_centered_check_cell(rule_enable_idx) is True
+                assert delegate._is_centered_check_cell(rule_note_idx) is False, "自动应答备注列误判为勾选框！"
+                assert delegate._is_centered_check_cell(send_data_idx) is False, "发送配置空内容列误判为勾选框！"
+                assert delegate._is_centered_check_cell(send_note_idx) is False, "发送配置空备注列误判为勾选框！"
+                assert delegate._is_centered_check_cell(send_hex_idx) is True
+                assert delegate._is_centered_check_cell(send_crlf_idx) is True
+
+                # 10. 勾选态与未勾选态自绘视觉清晰区分（勾选为蓝底白勾，未勾选为白底灰框）
+                win.show()
+                app.processEvents()
+                sends_img = win.table_sends.viewport().grab().toImage()
+                hex_rect = win.table_sends.visualItemRect(win.table_sends.item(0, 2))   # Unchecked
+                crlf_rect = win.table_sends.visualItemRect(win.table_sends.item(0, 3))  # Checked
+                # 未勾选方框中心应为纯白 #ffffff
+                assert sends_img.pixelColor(hex_rect.center()).name() == "#ffffff", "未勾选方框内部应为白色"
+                # 勾选方框内应同时存在蓝色填充与白色对勾像素
+                checked_colors = {
+                    sends_img.pixelColor(x, y).name()
+                    for x in range(crlf_rect.center().x() - 6, crlf_rect.center().x() + 7)
+                    for y in range(crlf_rect.center().y() - 6, crlf_rect.center().y() + 7)
+                }
+                assert "#2563eb" in checked_colors, f"勾选框缺少蓝色填充: {checked_colors}"
+                assert "#ffffff" in checked_colors, f"勾选框缺少白色对勾: {checked_colors}"
             finally:
                 win.close()
 
