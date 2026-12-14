@@ -211,6 +211,13 @@ def test_ui_stability_and_performance():
                     win.cb_baudrate.setCurrentText("115200")
                     assert mock_save.call_count == 0, "高频编辑期间不应同步反复写盘"
                     assert win._save_timer.isActive()
+
+                # 8. 发送配置表第 0 列按钮单元格参与整行选中，避免高亮断层
+                win._add_empty_send()
+                win.table_sends.selectRow(0)
+                assert win.table_sends.item(0, 0) is not None
+                assert win.table_sends.item(0, 0).isSelected(), "发送配置第 0 列未参与整行高亮"
+                assert win.table_sends.item(0, 1).isSelected()
             finally:
                 win.close()
 

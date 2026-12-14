@@ -1,0 +1,5 @@
+PyQt6>=6.4.0
+pyserial>=3.5
+
+# Windows 打包可执行文件时按需安装：
+# pyinstaller>=6.0.0

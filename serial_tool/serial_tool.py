@@ -25,7 +25,7 @@ import threading
 import serial
 import serial.tools.list_ports
 
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import Qt, QEvent, QRect, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QGroupBox, QLabel, QComboBox, QPushButton, QCheckBox,
@@ -55,12 +55,81 @@ _ICON_CANDIDATES = (
 )
 ICON_PATH = next((p for p in _ICON_CANDIDATES if os.path.isfile(p)), "")
 
-# 行内「发送」按钮：背景透明，让整行选中底色在按钮内部也透出来
+# 行内「发送」按钮：清晰浅底与细边框，配合透明容器确保第 0 列选中高亮连续可见
 _SEND_BTN_QSS = (
-    "QPushButton { background: transparent; border: 1px solid #b5b5b5;"
-    " border-radius: 3px; padding: 1px 8px; }"
-    "QPushButton:hover { background: rgba(0, 0, 0, 0.06); }"
-    "QPushButton:disabled { color: #a0a0a0; border-color: #dcdcdc; }"
+    "QPushButton {"
+    "  background-color: #ffffff;"
+    "  color: #1f2937;"
+    "  border: 1px solid #cbd5e1;"
+    "  border-radius: 3px;"
+    "  padding: 1px 8px;"
+    "}"
+    "QPushButton:hover {"
+    "  background-color: #eff6ff;"
+    "  border-color: #60a5fa;"
+    "  color: #1d4ed8;"
+    "}"
+    "QPushButton:pressed {"
+    "  background-color: #dbeafe;"
+    "  border-color: #3b82f6;"
+    "}"
+    "QPushButton:disabled {"
+    "  background-color: #f3f4f6;"
+    "  color: #9ca3af;"
+    "  border-color: #e5e7eb;"
+    "}"
+)
+
+# 统一表格样式：绕开 Windows 原生单元格分块高亮，实现整行平整连续的浅蓝选中态
+_TABLE_QSS = (
+    "QTableWidget {"
+    "  background-color: #ffffff;"
+    "  alternate-background-color: #fafafa;"
+    "  gridline-color: #e6e9ef;"
+    "  selection-background-color: #dcebff;"
+    "  selection-color: #111827;"
+    "  outline: 0;"
+    "}"
+    "QTableWidget::item {"
+    "  padding: 2px 6px;"
+    "  border: none;"
+    "}"
+    "QTableWidget::item:hover {"
+    "  background-color: #f3f7ff;"
+    "}"
+    "QTableWidget::item:selected,"
+    "QTableWidget::item:selected:active,"
+    "QTableWidget::item:selected:!active {"
+    "  background-color: #dcebff;"
+    "  color: #111827;"
+    "}"
+    "QTableWidget::item:focus {"
+    "  outline: none;"
+    "  border: none;"
+    "}"
+    "QTableWidget QLineEdit {"
+    "  background-color: #ffffff;"
+    "  color: #111827;"
+    "  border: 1px solid #3b82f6;"
+    "  padding: 0 4px;"
+    "  selection-background-color: #3b82f6;"
+    "  selection-color: #ffffff;"
+    "}"
+    "QHeaderView::section {"
+    "  background-color: #f5f6f8;"
+    "  color: #374151;"
+    "  padding: 4px 6px;"
+    "  border: none;"
+    "  border-right: 1px solid #e2e5ea;"
+    "  border-bottom: 1px solid #d5d9e0;"
+    "  font-weight: 500;"
+    "}"
+    "QTableCornerButton::section {"
+    "  background-color: #f5f6f8;"
+    "  border: none;"
+    "  border-right: 1px solid #e2e5ea;"
+    "  border-bottom: 1px solid #d5d9e0;"
+    "}"
 )
 
 # ---------------- 多项目配置（schema 2） ----------------
@@ -137,20 +206,96 @@ def bytes_to_hex_str(b: bytes) -> str:
 
 
 class _PlainItemDelegate(QStyledItemDelegate):
-    """去掉当前单元格的虚线焦点框（选中底色保留），避免看起来像有文本光标/竖线"""
+    """去掉焦点虚线框，并将纯勾选列（无文本的 checkable 单元格）复选框居中绘制与响应点击"""
+
+    @staticmethod
+    def _is_centered_check_cell(index) -> bool:
+        flags = index.flags()
+        if not (flags & Qt.ItemFlag.ItemIsUserCheckable):
+            return False
+        text = index.data(Qt.ItemDataRole.DisplayRole)
+        return not text
+
+    @staticmethod
+    def _centered_check_rect(option: QStyleOptionViewItem) -> QRect:
+        style = option.widget.style() if option.widget is not None else QApplication.style()
+        indicator = style.subElementRect(
+            QStyle.SubElement.SE_ItemViewItemCheckIndicator, option, option.widget
+        )
+        w = indicator.width() or 16
+        h = indicator.height() or 16
+        x = option.rect.x() + (option.rect.width() - w) // 2
+        y = option.rect.y() + (option.rect.height() - h) // 2
+        return QRect(x, y, w, h)
 
     def paint(self, painter, option, index):
         opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
         opt.state &= ~QStyle.StateFlag.State_HasFocus
+
+        if self._is_centered_check_cell(index):
+            style = opt.widget.style() if opt.widget is not None else QApplication.style()
+            opt.features &= ~QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+            opt.text = ""
+            style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+
+            check_opt = QStyleOptionViewItem(opt)
+            check_opt.rect = self._centered_check_rect(opt)
+            check_opt.state &= ~(QStyle.StateFlag.State_On | QStyle.StateFlag.State_Off | QStyle.StateFlag.State_NoChange)
+            state_val = index.data(Qt.ItemDataRole.CheckStateRole)
+            if state_val == Qt.CheckState.Checked or state_val == Qt.CheckState.Checked.value:
+                check_opt.state |= QStyle.StateFlag.State_On
+            else:
+                check_opt.state |= QStyle.StateFlag.State_Off
+            style.drawPrimitive(
+                QStyle.PrimitiveElement.PE_IndicatorItemViewItemCheck, check_opt, painter, opt.widget
+            )
+            return
+
         super().paint(painter, opt, index)
+
+    def editorEvent(self, event, model, option, index):
+        if not self._is_centered_check_cell(index):
+            return super().editorEvent(event, model, option, index)
+
+        flags = index.flags()
+        if not (flags & Qt.ItemFlag.ItemIsEnabled):
+            return False
+
+        etype = event.type()
+        if etype in (QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick):
+            if event.button() != Qt.MouseButton.LeftButton:
+                return False
+            opt = QStyleOptionViewItem(option)
+            self.initStyleOption(opt, index)
+            hit_rect = self._centered_check_rect(opt).adjusted(-4, -4, 4, 4)
+            pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            if not hit_rect.contains(pos):
+                return False
+            if etype == QEvent.Type.MouseButtonDblClick:
+                return True
+        elif etype == QEvent.Type.KeyPress:
+            if event.key() not in (Qt.Key.Key_Space, Qt.Key.Key_Select):
+                return False
+        else:
+            return False
+
+        cur = index.data(Qt.ItemDataRole.CheckStateRole)
+        is_checked = (cur == Qt.CheckState.Checked or cur == Qt.CheckState.Checked.value)
+        new_state = Qt.CheckState.Unchecked if is_checked else Qt.CheckState.Checked
+        return model.setData(index, new_state, Qt.ItemDataRole.CheckStateRole)
 
 
 def _apply_table_palette(table):
-    """统一选中行配色：浅蓝底 + 黑字，不受系统深色高亮影响"""
+    """统一表格整行选中高亮、交替行底色与表头样式（跨 Windows/Linux 一致）"""
     pal = table.palette()
-    pal.setColor(QPalette.ColorRole.Highlight, QColor("#cfe3ff"))
-    pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#000000"))
+    pal.setColor(QPalette.ColorRole.Highlight, QColor("#dcebff"))
+    pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#111827"))
     table.setPalette(pal)
+    table.setStyleSheet(_TABLE_QSS)
+    table.setAlternatingRowColors(True)
+    table.horizontalHeader().setHighlightSections(False)
+    table.verticalHeader().setHighlightSections(False)
 
 
 class SerialWorker(QThread):
@@ -678,6 +823,11 @@ class SerialToolWindow(QMainWindow):
         self.table_rules.setHorizontalHeaderLabels(["启用", "触发条件", "应答内容", "格式", "加换行", "延时(ms)", "备注"])
         self.table_rules.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table_rules.horizontalHeader().setStretchLastSection(True)
+        self.table_rules.setColumnWidth(0, 52)
+        self.table_rules.setColumnWidth(3, 64)
+        self.table_rules.setColumnWidth(4, 64)
+        self.table_rules.setColumnWidth(5, 74)
+        self.table_rules.verticalHeader().setDefaultSectionSize(30)
         self.table_rules.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         # 正常文本编辑：只有双击 / F2 才进编辑框；单击只选中行，不会看起来像在输入
         self.table_rules.setEditTriggers(
@@ -1459,12 +1609,20 @@ class SerialToolWindow(QMainWindow):
         self.table_sends.setRowCount(len(self.sends))
         self._send_buttons = []
         for row, preset in enumerate(self.sends):
+            # 第 0 列放入不可编辑但可选中的 item，确保整行高亮覆盖到按钮列而不是从第 2 列才开始
+            btn_cell_item = QTableWidgetItem()
+            btn_cell_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            self.table_sends.setItem(row, 0, btn_cell_item)
+
             btn = QPushButton("发送")
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.setStyleSheet(_SEND_BTN_QSS)
-            btn.clicked.connect(lambda _checked=False, r=row: self._send_preset(r))
+            btn.clicked.connect(lambda _checked=False, r=row: self._on_send_btn_clicked(r))
             self._send_buttons.append(btn)
-            # 用带边距的容器承载按钮，让整行选中底色在按钮四周可见，避免该列看起来没高亮
+            # 透明容器承载按钮，使第 0 列的整行选中底色在按钮四周完整透出
             holder = QWidget()
+            holder.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            holder.setStyleSheet("background: transparent;")
             holder_layout = QHBoxLayout(holder)
             holder_layout.setContentsMargins(6, 3, 6, 3)
             holder_layout.addWidget(btn)
@@ -1569,6 +1727,12 @@ class SerialToolWindow(QMainWindow):
             self.sends.clear()
             self._refresh_sends_table()
             self.save_rules_to_disk()
+
+    def _on_send_btn_clicked(self, row: int):
+        """点击行内「发送」按钮时同步选中该行并发送预设"""
+        if 0 <= row < self.table_sends.rowCount():
+            self.table_sends.selectRow(row)
+        self._send_preset(row)
 
     def _send_preset(self, row: int):
         """发送指定行的预设内容（仅此一次）"""
